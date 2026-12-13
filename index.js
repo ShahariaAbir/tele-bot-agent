@@ -2245,6 +2245,81 @@ bot.catch((error) => {
   console.error("Telegram bot error:", error);
 });
 
+
+
+function isRetryableTelegramStartupError(error) {
+  const retryableCodes = new Set([
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EAI_AGAIN",
+    "ENOTFOUND",
+    "EPIPE",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_SOCKET",
+  ]);
+
+  let current = error;
+  for (let i = 0; current && i < 4; i += 1) {
+    if (retryableCodes.has(current.code)) return true;
+
+    const status =
+      current.response?.error_code ??
+      current.response?.statusCode ??
+      current.response?.status ??
+      current.statusCode ??
+      current.status;
+
+    if (status === 429 || status >= 500) return true;
+
+    current = current.cause;
+  }
+
+  return /timeout|network|socket|fetch failed|connection reset/i
+    .test(String(error?.message || ""));
+}
+
+async function launchTelegramWithRetry() {
+  let attempt = 0;
+
+  while (true) {
+    let connected = false;
+
+    try {
+      await bot.launch({}, () => {
+        connected = true;
+        console.log("Telegram connected. Bot polling is active.");
+      });
+
+      return;
+    } catch (error) {
+      // Once connected, polling failures should restart the worker.
+      if (connected) throw error;
+
+      // Invalid tokens and other permanent errors should not loop forever.
+      if (!isRetryableTelegramStartupError(error)) throw error;
+
+      attempt += 1;
+
+      const delay = Math.min(
+        5000 * (2 ** Math.min(attempt - 1, 4)),
+        60000
+      );
+
+      console.warn(
+        `Telegram startup connection failed (${error?.code || error?.name || "network error"}). ` +
+        `Retrying in ${Math.round(delay / 1000)} seconds. Attempt ${attempt}.`
+      );
+
+      await sleep(delay);
+    }
+  }
+}
+
+
+
 async function main() {
   // Startup check ensures credentials and database connectivity are valid.
   const { error: dbError } = await supabase.from("bot_users").select("chat_id").limit(1);
@@ -2254,12 +2329,16 @@ async function main() {
   console.log(`Database connected. Existing owner: ${owner ?? "not linked yet"}`);
 
   // Start Telegram polling without blocking the scheduler.
-  bot.launch().catch((error) => {
-    console.error("Telegram bot launch failed:", error);
-    process.exit(1);
-  });
+ // Start Telegram with automatic retries for temporary startup failures.
+void launchTelegramWithRetry().catch((error) => {
+  console.error(
+    "Telegram bot stopped. Worker will restart.",
+    error?.code || error?.name || "unknown error"
+  );
+  process.exit(1);
+});
 
-  console.log("SenseNova Telegram companion is running with Supabase.");
+console.log("Supabase connected. Telegram connection is starting.");
 
   // Start the reminder scheduler.
   await createDailyProactiveTasks();
