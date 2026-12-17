@@ -30,6 +30,12 @@ services:
         value: https://token.sensenova.ai/v1
       - key: SENSENOVA_MODEL
         value: sensenova-6.8-flash-lite
+      - key: INFERWAY_API_KEY
+        sync: false
+      - key: INFERWAY_BASE_URL
+        value: https://api.inferway.ai/v1
+      - key: INFERWAY_MODEL
+        value: qwen/qwen4-35b-a3b-uncensored
       - key: OPENROUTER_API_KEY
         sync: false
       - key: TAVILY_API_KEY
