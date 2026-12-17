@@ -2245,6 +2245,22 @@ bot.catch((error) => {
   console.error("Telegram bot error:", error);
 });
 
+// Telegram can be briefly unreachable from the host (ETIMEDOUT, DNS, resets). Retry with backoff instead of crashing;
+// real errors (bad token 401, another instance polling 409) still stop the process.
+async function launchTelegram() {
+  for (let attempt = 1; ; attempt += 1) {
+    try { await bot.launch(); return; }
+    catch (error) {
+      const code = String(error?.code || error?.errno || error?.cause?.code || "").toUpperCase();
+      const network = error?.type === "system" || ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code) || /network|timed? ?out|socket hang up|fetch failed/i.test(String(error?.message || ""));
+      if (!network) throw error;
+      const waitMs = Math.min(60_000, 5_000 * attempt);
+      console.warn(`Telegram unreachable (${code || error?.message || "network error"}); retry ${attempt} in ${Math.round(waitMs / 1000)}s.`);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
 async function main() {
   // Startup check ensures credentials and database connectivity are valid.
   const { error: dbError } = await supabase.from("bot_users").select("chat_id").limit(1);
@@ -2254,7 +2270,7 @@ async function main() {
   console.log(`Database connected. Existing owner: ${owner ?? "not linked yet"}`);
 
   // Start Telegram polling without blocking the scheduler.
-  bot.launch().catch((error) => {
+  launchTelegram().catch((error) => {
     console.error("Telegram bot launch failed:", error);
     process.exit(1);
   });
