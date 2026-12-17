@@ -1,6 +1,6 @@
 import { sharedRequestGovernor } from "./request-governor.js";
 const DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-export const PROVIDERS = ["gemini", "openrouter", "sensenova"];
+export const PROVIDERS = ["gemini", "openrouter", "sensenova", "inferway"];
 // Built-in Gemini tools / file parts cannot be expressed in the OpenAI format, so those requests must stay on Gemini.
 const GEMINI_ONLY_TOOLS = ["urlContext", "codeExecution", "googleSearch", "googleSearchRetrieval", "googleMaps", "fileSearch"];
 
@@ -23,6 +23,7 @@ export function providerInfo(env = process.env) {
     gemini: { configured: Boolean(env.GEMINI_API_KEY), model: env.GEMINI_MODEL || "gemini-flash-latest" },
     openrouter: { configured: Boolean(env.OPENROUTER_API_KEY), model: env.OPENROUTER_FALLBACK_MODEL || "openrouter/free" },
     sensenova: { configured: Boolean(env.SENSENOVA_API_KEY), model: env.SENSENOVA_MODEL || "sensenova-6.8-flash-lite", baseUrl: (env.SENSENOVA_BASE_URL || "https://token.sensenova.ai/v1").replace(/\/$/, "") },
+    inferway: { configured: Boolean(env.INFERWAY_API_KEY), model: env.INFERWAY_MODEL || "qwen/qwen4-35b-a3b-uncensored", baseUrl: (env.INFERWAY_BASE_URL || "https://api.inferway.ai/v1").replace(/\/$/, "") },
   };
 }
 
@@ -206,7 +207,7 @@ async function callOpenAICompatible({ name, spec, params, fetchImpl }) {
 
 /**
  * Request-scoped provider router.
- * - `getPrimaryProvider()` (gemini | openrouter | sensenova) picks the first provider to try; the owner can change it from Telegram.
+ * - `getPrimaryProvider()` (gemini | openrouter | sensenova | inferway) picks the first provider to try; the owner can change it from Telegram.
  * - After a temporary failure the rest of this request moves down the chain (the other configured providers) so tool turns stay consistent.
  * - Requests that need Gemini-only features (URL reading, code execution, PDFs/images) always stay on Gemini.
  * - Requests with tool definitions skip providers that have been found not to support tools.
@@ -219,6 +220,9 @@ export function createModelRouter({
   senseNovaApiKey = process.env.SENSENOVA_API_KEY,
   senseNovaModel = process.env.SENSENOVA_MODEL || "sensenova-6.8-flash-lite",
   senseNovaBaseUrl = process.env.SENSENOVA_BASE_URL || "https://token.sensenova.ai/v1",
+  inferwayApiKey = process.env.INFERWAY_API_KEY,
+  inferwayModel = process.env.INFERWAY_MODEL || "qwen/qwen4-35b-a3b-uncensored",
+  inferwayBaseUrl = process.env.INFERWAY_BASE_URL || "https://api.inferway.ai/v1",
   getPrimaryProvider = () => process.env.AI_PRIMARY_PROVIDER || "gemini",
   fetchImpl = fetch, logger = console, onUsage = null, governor = sharedRequestGovernor,
 }) {
@@ -231,6 +235,12 @@ export function createModelRouter({
     sensenova: {
       apiKey: senseNovaApiKey, model: senseNovaModel, url: `${String(senseNovaBaseUrl).replace(/\/$/, "")}/chat/completions`, headers: {},
       timeoutMs: Math.max(10_000, Number(process.env.SENSENOVA_TIMEOUT_MS) || 90_000), reasoningHeadroom: true,
+    },
+    // Inferway: OpenAI-compatible. POST {base}/chat/completions with "Authorization: Bearer $INFERWAY_API_KEY".
+    // The bot needs the whole reply at once, so requests are sent without "stream": true.
+    inferway: {
+      apiKey: inferwayApiKey, model: inferwayModel, url: `${String(inferwayBaseUrl).replace(/\/$/, "")}/chat/completions`, headers: {},
+      timeoutMs: Math.max(10_000, Number(process.env.INFERWAY_TIMEOUT_MS) || 90_000), reasoningHeadroom: true,
     },
   };
   const available = (name) => (name === "gemini" ? Boolean(gemini?.models?.generateContent) : Boolean(specs[name]?.apiKey));
