@@ -1,5 +1,4 @@
 import "dotenv/config";
-import { createServer } from "node:http";
 import { Telegraf } from "telegraf";
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
@@ -74,7 +73,7 @@ const taskEngine = new TaskEngine({
 // Conversation context is deliberately temporary. Personal memory is only saved on explicit request.
 const scriptEngine = new ScriptEngine({ db, checked });
 const knowledgeEngine = new KnowledgeEngine({ db, checked });
-// Which AI provider answers first (gemini | openrouter | sensenova). Change it from Telegram with /provider.
+// Which AI provider answers first (gemini | openrouter | sensenova | inferway). Change it from Telegram with /provider.
 const providerSettings = new ProviderSettings({ db, checked });
 const usageManager = new UsageManager({ db, checked, dailyLimit: Number(process.env.AGENT_DAILY_AI_REQUEST_LIMIT) || 300 });
 
@@ -100,7 +99,6 @@ const ragService = new RagService({
   },
 });
 let supervisor = null;
-let healthServer = null;
 
 const conversations = new Map();
 const lastActive = new Map();      // chatId -> last time the user wrote
@@ -1651,7 +1649,7 @@ bot.start(async (ctx) => {
     "/instaboxpause — pause the VM (keeps memory and running programs)\n" +
     "/instaboxshutdown — fully stop the VM (ends programs, keeps files)\n" +
     "/instaboxstatus — show InstaBox VM state\n" +
-    "/provider — choose primary AI: gemini, openrouter or sensenova (/provider test)\n" +
+    "/provider — choose primary AI: gemini, openrouter, sensenova or inferway (/provider test)\n" +
     "/ragadd <text> — save text to your knowledge base (or send a file with caption /ragadd)\n" +
     "/ragurl <link> — save a web page\n" +
     "/ragask <question> — cited, fact-checked answer from your documents\n" +
@@ -1810,7 +1808,7 @@ bot.command("instaboxstatus", async (ctx) => {
 
 
 // ---------- Phase 12: choose the primary AI provider from Telegram ----------
-const PROVIDER_LABEL = { gemini: "Gemini", openrouter: "OpenRouter", sensenova: "SenseNova" };
+const PROVIDER_LABEL = { gemini: "Gemini", openrouter: "OpenRouter", sensenova: "SenseNova", inferway: "Inferway" };
 function providerStatusText() {
   const info = providerInfo(); const caps = providerCapabilities(); const primary = providerSettings.current();
   const lines = PROVIDERS.map((name) => {
@@ -1818,7 +1816,7 @@ function providerStatusText() {
     const tools = caps[name]?.tools === true ? "tools ✓" : caps[name]?.tools === false ? "tools ✗ (tool requests use another provider)" : "tools untested";
     return `${name === primary ? "▶" : "•"} ${PROVIDER_LABEL[name]} — ${i.configured ? "key set" : "NO KEY"} — ${i.model} — ${name === "gemini" ? "always supports tools" : tools}`;
   });
-  return `Primary AI provider: ${PROVIDER_LABEL[primary]}\n\n${lines.join("\n")}\n\nOrder used: ${[primary, ...PROVIDERS.filter((n) => n !== primary && info[n].configured)].join(" → ")}\nURL reading, code execution, PDFs and images always use Gemini.\n\nChange: /provider gemini | openrouter | sensenova\nTest:   /provider test [name]`
+  return `Primary AI provider: ${PROVIDER_LABEL[primary]}\n\n${lines.join("\n")}\n\nOrder used: ${[primary, ...PROVIDERS.filter((n) => n !== primary && info[n].configured)].join(" → ")}\nURL reading, code execution, PDFs and images always use Gemini.\n\nChange: /provider gemini | openrouter | sensenova | inferway\nTest:   /provider test [name]`
     + (providerSettings.persistent ? "" : "\n\n⚠ Not saved across restarts: run migrations/016_agent_settings.sql.");
 }
 bot.command("provider", async (ctx) => {
@@ -1842,8 +1840,8 @@ bot.command("provider", async (ctx) => {
       } catch (error) { out.push(`Tool calling: ✗ ${String(error.message || error).slice(0, 200)}`); }
       return ctx.reply(`${PROVIDER_LABEL[name]} test\n${out.join("\n")}${name !== "gemini" && out[1]?.includes("✗") ? "\n\nTool-using requests (reminders, RAG, InstaBox, search) will automatically use the next provider." : ""}`);
     }
-    if (!PROVIDERS.includes(arg)) return ctx.reply("Usage: /provider gemini | openrouter | sensenova | status | test [name]");
-    if (!providerInfo()[arg].configured) return ctx.reply(`${PROVIDER_LABEL[arg]} has no API key. Add ${arg === "sensenova" ? "SENSENOVA_API_KEY" : arg === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY"} to the bot's environment and redeploy first.`);
+    if (!PROVIDERS.includes(arg)) return ctx.reply("Usage: /provider gemini | openrouter | sensenova | inferway | status | test [name]");
+    if (!providerInfo()[arg].configured) return ctx.reply(`${PROVIDER_LABEL[arg]} has no API key. Add ${arg === "inferway" ? "INFERWAY_API_KEY" : arg === "sensenova" ? "SENSENOVA_API_KEY" : arg === "openrouter" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY"} to the bot's environment and redeploy first.`);
     const r = await providerSettings.set(arg);
     await ctx.reply(`Primary AI provider is now ${PROVIDER_LABEL[arg]}.${r.persisted ? "" : "\n⚠ Only until restart — run migrations/016_agent_settings.sql to save it."}\nRun /provider test to confirm it works with tools.`);
   } catch (error) { await ctx.reply(`Provider command failed: ${String(error.message || error).slice(0, 400)}`); }
@@ -2247,106 +2245,7 @@ bot.catch((error) => {
   console.error("Telegram bot error:", error);
 });
 
-function startHealthServer() {
-  const port = Number(process.env.PORT) || 10000;
-
-  const server = createServer((req, res) => {
-    if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-      });
-      res.end(JSON.stringify({
-        ok: true,
-        service: "sensenova-telegram-bot",
-        timestamp: new Date().toISOString(),
-      }));
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Not found");
-  });
-
-  server.on("error", (error) => {
-    console.error("Health server error:", error?.code || error?.name || "unknown error");
-    process.exit(1);
-  });
-
-  server.listen(port, "0.0.0.0", () => {
-    console.log(`Health server listening on port ${port}`);
-  });
-
-  return server;
-}
-
-function isRetryableTelegramStartupError(error) {
-  const retryableCodes = new Set([
-    "ETIMEDOUT",
-    "ECONNRESET",
-    "ECONNREFUSED",
-    "EHOSTUNREACH",
-    "ENETUNREACH",
-    "EAI_AGAIN",
-    "ENOTFOUND",
-    "EPIPE",
-    "UND_ERR_CONNECT_TIMEOUT",
-    "UND_ERR_SOCKET",
-  ]);
-
-  let current = error;
-  for (let i = 0; current && i < 4; i += 1) {
-    if (retryableCodes.has(current.code)) return true;
-
-    const status =
-      current.response?.error_code ??
-      current.response?.statusCode ??
-      current.response?.status ??
-      current.statusCode ??
-      current.status;
-
-    if (status === 429 || (Number(status) >= 500 && Number(status) <= 599)) return true;
-    current = current.cause;
-  }
-
-  return /timeout|network|socket|fetch failed|connection reset/i
-    .test(String(error?.message || ""));
-}
-
-async function launchTelegramWithRetry() {
-  let attempt = 0;
-
-  while (true) {
-    let connected = false;
-
-    try {
-      // Telegraf calls onLaunch after its initial getMe request succeeds.
-      // The launch promise remains pending while polling is active.
-      await bot.launch({}, () => {
-        connected = true;
-        console.log("Telegram connected. Bot polling is active.");
-      });
-      return;
-    } catch (error) {
-      // If polling fails after a successful connection, let Render restart the process.
-      if (connected) throw error;
-
-      // Bad tokens and other permanent errors should fail fast rather than loop forever.
-      if (!isRetryableTelegramStartupError(error)) throw error;
-
-      attempt += 1;
-      const delay = Math.min(5000 * (2 ** Math.min(attempt - 1, 4)), 60000);
-      console.warn(
-        `Telegram startup connection failed (${error?.code || error?.name || "network error"}). ` +
-        `Retrying in ${Math.round(delay / 1000)} seconds. Attempt ${attempt}.`
-      );
-      await sleep(delay);
-    }
-  }
-}
-
 async function main() {
-  healthServer = startHealthServer();
   // Startup check ensures credentials and database connectivity are valid.
   const { error: dbError } = await supabase.from("bot_users").select("chat_id").limit(1);
   if (dbError) throw new Error(`Supabase connection/schema check failed: ${dbError.message}`);
@@ -2354,16 +2253,13 @@ async function main() {
   const owner = await getOwnerChatId();
   console.log(`Database connected. Existing owner: ${owner ?? "not linked yet"}`);
 
-  // Start Telegram polling with retries for temporary initial network failures.
-  void launchTelegramWithRetry().catch((error) => {
-    console.error(
-      "Telegram bot stopped. Render will restart the service.",
-      error?.code || error?.name || "unknown error"
-    );
+  // Start Telegram polling without blocking the scheduler.
+  bot.launch().catch((error) => {
+    console.error("Telegram bot launch failed:", error);
     process.exit(1);
   });
 
-  console.log("Supabase connected. Telegram connection is starting.");
+  console.log("SenseNova Telegram companion is running with Supabase.");
 
   // Start the reminder scheduler.
   await createDailyProactiveTasks();
@@ -2393,7 +2289,6 @@ async function shutdown(signal) {
   console.log(`Received ${signal}; stopping bot cleanly.`);
   try { supervisor?.stop?.(); } catch {}
   try { bot.stop(signal); } catch {}
-  try { await new Promise((resolve) => healthServer.close(resolve)); } catch {}
   try { await supabase.auth.signOut({ scope: "local" }); } catch {}
   process.exit(0);
 }
