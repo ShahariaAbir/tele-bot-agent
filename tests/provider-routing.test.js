@@ -117,11 +117,41 @@ test("forced provider is tried alone; an unconfigured one is rejected", async ()
   await assert.rejects(() => router.generateContent({ provider: "openrouter", contents: "x", config: {} }), /not configured/);
 });
 
+test("Inferway as primary: exact URL, bearer key, model, no stream flag, Gemini untouched", async () => {
+  const calls = { urls: [], bodies: [], headers: null, gemini: 0 };
+  const router = createModelRouter({
+    gemini: { models: { generateContent: async () => { calls.gemini += 1; return { text: "from gemini", functionCalls: [] }; } } },
+    primaryModel: "gemini-x", governor: direct, logger: quiet,
+    inferwayApiKey: "iw-key", getPrimaryProvider: () => "inferway",
+    fetchImpl: async (url, options) => { calls.urls.push(url); calls.bodies.push(JSON.parse(options.body)); calls.headers = options.headers; return ok("Hi from Inferway"); },
+  });
+  const r = await router.generateContent({ contents: "Hello!", config: { maxOutputTokens: 300 }, purpose: "chat" });
+  assert.equal(r.text, "Hi from Inferway");
+  assert.equal(calls.urls[0], "https://api.inferway.ai/v1/chat/completions");
+  assert.equal(calls.headers.Authorization, "Bearer iw-key");
+  assert.equal(calls.bodies[0].model, "qwen/qwen4-35b-a3b-uncensored");
+  assert.equal(calls.bodies[0].stream, undefined);
+  assert.equal(calls.gemini, 0);
+  assert.equal(router.activeProvider, "inferway");
+});
+
+test("Inferway outage falls back to Gemini; Gemini stays the default when Inferway has no key", async () => {
+  const gemini = { models: { generateContent: async () => ({ text: "from gemini", functionCalls: [] }) } };
+  let router = createModelRouter({ gemini, primaryModel: "g", governor: direct, logger: quiet, inferwayApiKey: "k", getPrimaryProvider: () => "inferway", fetchImpl: async () => json({ error: { message: "busy" } }, 503) });
+  assert.equal((await router.generateContent({ contents: "x", config: {} })).text, "from gemini");
+  let hits = 0;
+  router = createModelRouter({ gemini, primaryModel: "g", governor: direct, logger: quiet, inferwayApiKey: "", getPrimaryProvider: () => "inferway", fetchImpl: async () => { hits += 1; return ok("no"); } });
+  assert.equal((await router.generateContent({ contents: "x", config: {} })).text, "from gemini");
+  assert.equal(hits, 0);
+});
+
 test("provider info reflects the environment", () => {
   const info = providerInfo({ GEMINI_API_KEY: "g", SENSENOVA_API_KEY: "s", SENSENOVA_BASE_URL: "https://token.sensenova.cn/v1/" });
   assert.equal(info.gemini.configured, true); assert.equal(info.openrouter.configured, false);
   assert.equal(info.sensenova.baseUrl, "https://token.sensenova.cn/v1");
   assert.equal(info.sensenova.model, "sensenova-6.8-flash-lite");
+  const iw = providerInfo({ INFERWAY_API_KEY: "i" }).inferway;
+  assert.deepEqual([iw.configured, iw.model, iw.baseUrl], [true, "qwen/qwen4-35b-a3b-uncensored", "https://api.inferway.ai/v1"]);
 });
 
 // ---- ProviderSettings ----
