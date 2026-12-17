@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { createServer } from "node:http";
 import { Telegraf } from "telegraf";
 import { GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
@@ -99,6 +100,7 @@ const ragService = new RagService({
   },
 });
 let supervisor = null;
+let healthServer = null;
 
 const conversations = new Map();
 const lastActive = new Map();      // chatId -> last time the user wrote
@@ -2245,23 +2247,106 @@ bot.catch((error) => {
   console.error("Telegram bot error:", error);
 });
 
-// Telegram can be briefly unreachable from the host (ETIMEDOUT, DNS, resets). Retry with backoff instead of crashing;
-// real errors (bad token 401, another instance polling 409) still stop the process.
-async function launchTelegram() {
-  for (let attempt = 1; ; attempt += 1) {
-    try { await bot.launch(); return; }
-    catch (error) {
-      const code = String(error?.code || error?.errno || error?.cause?.code || "").toUpperCase();
-      const network = error?.type === "system" || ["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code) || /network|timed? ?out|socket hang up|fetch failed/i.test(String(error?.message || ""));
-      if (!network) throw error;
-      const waitMs = Math.min(60_000, 5_000 * attempt);
-      console.warn(`Telegram unreachable (${code || error?.message || "network error"}); retry ${attempt} in ${Math.round(waitMs / 1000)}s.`);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+function startHealthServer() {
+  const port = Number(process.env.PORT) || 10000;
+
+  const server = createServer((req, res) => {
+    if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({
+        ok: true,
+        service: "sensenova-telegram-bot",
+        timestamp: new Date().toISOString(),
+      }));
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+  });
+
+  server.on("error", (error) => {
+    console.error("Health server error:", error?.code || error?.name || "unknown error");
+    process.exit(1);
+  });
+
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`Health server listening on port ${port}`);
+  });
+
+  return server;
+}
+
+function isRetryableTelegramStartupError(error) {
+  const retryableCodes = new Set([
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EAI_AGAIN",
+    "ENOTFOUND",
+    "EPIPE",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_SOCKET",
+  ]);
+
+  let current = error;
+  for (let i = 0; current && i < 4; i += 1) {
+    if (retryableCodes.has(current.code)) return true;
+
+    const status =
+      current.response?.error_code ??
+      current.response?.statusCode ??
+      current.response?.status ??
+      current.statusCode ??
+      current.status;
+
+    if (status === 429 || (Number(status) >= 500 && Number(status) <= 599)) return true;
+    current = current.cause;
+  }
+
+  return /timeout|network|socket|fetch failed|connection reset/i
+    .test(String(error?.message || ""));
+}
+
+async function launchTelegramWithRetry() {
+  let attempt = 0;
+
+  while (true) {
+    let connected = false;
+
+    try {
+      // Telegraf calls onLaunch after its initial getMe request succeeds.
+      // The launch promise remains pending while polling is active.
+      await bot.launch({}, () => {
+        connected = true;
+        console.log("Telegram connected. Bot polling is active.");
+      });
+      return;
+    } catch (error) {
+      // If polling fails after a successful connection, let Render restart the process.
+      if (connected) throw error;
+
+      // Bad tokens and other permanent errors should fail fast rather than loop forever.
+      if (!isRetryableTelegramStartupError(error)) throw error;
+
+      attempt += 1;
+      const delay = Math.min(5000 * (2 ** Math.min(attempt - 1, 4)), 60000);
+      console.warn(
+        `Telegram startup connection failed (${error?.code || error?.name || "network error"}). ` +
+        `Retrying in ${Math.round(delay / 1000)} seconds. Attempt ${attempt}.`
+      );
+      await sleep(delay);
     }
   }
 }
 
 async function main() {
+  healthServer = startHealthServer();
   // Startup check ensures credentials and database connectivity are valid.
   const { error: dbError } = await supabase.from("bot_users").select("chat_id").limit(1);
   if (dbError) throw new Error(`Supabase connection/schema check failed: ${dbError.message}`);
@@ -2269,13 +2354,16 @@ async function main() {
   const owner = await getOwnerChatId();
   console.log(`Database connected. Existing owner: ${owner ?? "not linked yet"}`);
 
-  // Start Telegram polling without blocking the scheduler.
-  launchTelegram().catch((error) => {
-    console.error("Telegram bot launch failed:", error);
+  // Start Telegram polling with retries for temporary initial network failures.
+  void launchTelegramWithRetry().catch((error) => {
+    console.error(
+      "Telegram bot stopped. Render will restart the service.",
+      error?.code || error?.name || "unknown error"
+    );
     process.exit(1);
   });
 
-  console.log("SenseNova Telegram companion is running with Supabase.");
+  console.log("Supabase connected. Telegram connection is starting.");
 
   // Start the reminder scheduler.
   await createDailyProactiveTasks();
@@ -2305,6 +2393,7 @@ async function shutdown(signal) {
   console.log(`Received ${signal}; stopping bot cleanly.`);
   try { supervisor?.stop?.(); } catch {}
   try { bot.stop(signal); } catch {}
+  try { await new Promise((resolve) => healthServer.close(resolve)); } catch {}
   try { await supabase.auth.signOut({ scope: "local" }); } catch {}
   process.exit(0);
 }
